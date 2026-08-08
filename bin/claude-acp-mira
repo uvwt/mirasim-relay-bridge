@@ -1,0 +1,33 @@
+#!/bin/zsh
+# claude-acp-mira — Zed 用的 Claude ACP 适配器，走 Mirasim 的反代。
+#
+# 对应 Zed registry 里的 claude-acp（@agentclientprotocol/claude-agent-acp）。
+# Zed 的 agent_servers.env 只能写静态值，而 Mirasim 的 proxyPort 是运行时分配的，
+# 所以这里在启动适配器之前先动态发现端口再注入。
+#
+# 适配器装在固定位置（不走 npx on-demand，省掉每次启动的解析/下载）：
+#   npm install --prefix ~/.local/share/mirasim-acp @agentclientprotocol/claude-agent-acp@<ver>
+# 升级版本就重跑上面这行；MIRA_ACP_BIN 可指向别处。
+#
+# stdout 是 ACP 的 JSON-RPC 通道，诊断信息一律只往 stderr 写。
+
+emulate -L zsh
+set -uo pipefail
+# Zed 拉起子进程时 PATH 可能很干净，显式补上 node 和系统工具。
+export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+
+ACP_BIN=${MIRA_ACP_BIN:-$HOME/.local/share/mirasim-acp/node_modules/.bin/claude-agent-acp}
+[[ -e $ACP_BIN ]] || {
+  print -u2 -- "claude-acp-mira: 找不到 ACP 适配器：$ACP_BIN"
+  print -u2 -- "  装一下：npm install --prefix ~/.local/share/mirasim-acp @agentclientprotocol/claude-agent-acp"
+  exit 1
+}
+
+port=$("${0:A:h}/mirasim-relay-port") || exit 1
+
+export ANTHROPIC_BASE_URL="http://127.0.0.1:$port"
+export ANTHROPIC_AUTH_TOKEN="mirasim-relay-managed-credential"  # 占位符；真凭证由 Mirasim 注入
+unset ANTHROPIC_API_KEY
+
+print -u2 -- "claude-acp-mira: → $ANTHROPIC_BASE_URL"
+exec node "$ACP_BIN" "$@"

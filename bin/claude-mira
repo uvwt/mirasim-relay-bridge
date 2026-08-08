@@ -1,0 +1,24 @@
+#!/bin/zsh
+# claude-mira — 让独立的 claude CLI 走 Mirasim 内置的 Anthropic 反代。
+#
+# 链路：claude → 127.0.0.1:<proxyPort>（Mirasim 注入托管凭证）→ 官方 relay → 上游模型服务
+#
+# 前提：Mirasim.app 正在运行。参数原样透传给 claude。
+
+emulate -L zsh
+set -uo pipefail
+
+CLAUDE_BIN=${MIRA_CLAUDE_BIN:-$HOME/.local/bin/claude}
+[[ -x $CLAUDE_BIN ]] || {
+  print -u2 -- "claude-mira: 找不到 claude 可执行文件：$CLAUDE_BIN（可用 MIRA_CLAUDE_BIN 覆盖）"
+  exit 1
+}
+
+port=$("${0:A:h}/mirasim-relay-port") || exit 1
+
+export ANTHROPIC_BASE_URL="http://127.0.0.1:$port"
+export ANTHROPIC_AUTH_TOKEN="mirasim-relay-managed-credential"  # 占位符；真凭证由 Mirasim 注入
+unset ANTHROPIC_API_KEY
+
+print -u2 -- "claude-mira: → $ANTHROPIC_BASE_URL"
+exec "$CLAUDE_BIN" "$@"

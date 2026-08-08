@@ -1,0 +1,34 @@
+#!/bin/zsh
+# mirasim-relay-port — 打印 Mirasim 本地 Anthropic 反代的端口，找不到则退出 1。
+#
+# Mirasim 的 proxyPort 是运行时分配的（每次启动 / 每个 agent 会话都可能不同），只能动态发现：
+# 在它监听的本地端口里，GET /v1/models 返回模型列表的是反代，返回 HTML 的是 web UI。
+# 端口号从小到大试，优先命中 Mirasim 启动时就建好的那个（比单次会话的代理活得久）。
+#
+# MIRA_RELAY_PORT=<port> 可跳过发现、直接指定。
+
+emulate -L zsh
+set -uo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+
+if [[ -n ${MIRA_RELAY_PORT:-} ]]; then
+  print -- ${MIRA_RELAY_PORT}
+  exit 0
+fi
+
+# 不用 pgrep：macOS 上它读不到 Mirasim 主进程的 argv，只能匹配到 helper 进程。
+listening=$(lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null |
+            awk '$1 ~ /Mirasim/ && $9 ~ /:[0-9]+$/ { sub(/.*:/, "", $9); print $9 }' | sort -u)
+[[ -n $listening ]] || { print -u2 -- "mirasim-relay-port: Mirasim 没在运行，先打开 Mirasim.app"; exit 1 }
+
+for p in ${(f)listening}; do
+  body=$(curl -sf --max-time 3 "http://127.0.0.1:$p/v1/models" \
+           -H 'anthropic-version: 2023-06-01' 2>/dev/null) || continue
+  if [[ $body == *'"object":"model"'* ]]; then
+    print -- $p
+    exit 0
+  fi
+done
+
+print -u2 -- "mirasim-relay-port: Mirasim 在运行，但没找到可用的反代端口（agent 会话可能已全部结束）"
+exit 1
