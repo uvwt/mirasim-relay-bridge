@@ -7,7 +7,7 @@ macOS only（依赖 `lsof` 的行为和 macOS 上的进程模型）。
 
 > **前提比你想的严格**：反代**不是应用级常驻**的。Mirasim 为每次 agent run 起一个代理，
 > run 结束就 `dispose()`。所以光开着 Mirasim 不够 —— 得有一个**正在跑的 agent 会话**，
-> 代理才存在。详见[限制](#限制)。
+> 代理才存在。长驻客户端（Zed）建议配合[常驻转发器](#常驻转发器)。
 
 
 ---
@@ -150,9 +150,47 @@ cd mirasim-relay-bridge
 
 | 脚本 | 作用 |
 |---|---|
-| `mirasim-relay-port` | 打印反代端口，找不到则退出 1。另外两个脚本都调它 |
+| `mirasim-relay-port` | 打印反代端口，找不到则退出 1。其余脚本都调它 |
 | `claude-mira` | 包 `claude` CLI：发现端口 → 注入 env → `exec claude "$@"` |
 | `claude-acp-mira` | 包 ACP 适配器，给 Zed 用 |
+| `mirasim-relay-forwarder` | 常驻转发器：固定端口对外，每个请求解析当前的 Mirasim 端口 |
+
+## 常驻转发器
+
+长驻客户端有个结构性问题：**端口只在启动时发现一次**。Zed 的 ACP server 一开就是几小时，
+它绑定的那个 Mirasim 会话一结束，端口就没了，agent 随之报废。
+
+转发器把这层解耦开：
+
+```
+Zed → 127.0.0.1:62999（固定，转发器）→ 127.0.0.1:<proxyPort>（每次请求现解析）→ relay
+```
+
+- 端口缓存起来复用；**上游连不上（`ECONNREFUSED`）就作废缓存、重新解析、重试一次**。
+  于是 Mirasim 会话轮换时客户端完全无感。
+- 响应**原样流式透传**，SSE 不缓冲（实测首字节/总耗时的比例跟直连一致）。
+- 完全没有代理时返回 **503 + Anthropic 错误结构**，客户端能显示成正常报错而不是崩掉。
+- `GET /__mira/health` 看当前状态。
+
+装成 launchd LaunchAgent（`RunAtLoad` + `KeepAlive`，进程被杀会自动拉起）：
+
+```bash
+./install.sh --daemon
+```
+
+管理：
+
+```bash
+launchctl kickstart -k gui/$UID/local.mirasim-relay-forwarder   # 重启
+launchctl bootout gui/$UID/local.mirasim-relay-forwarder        # 停掉
+curl -s http://127.0.0.1:62999/__mira/health
+tail -f ~/Library/Logs/mirasim-relay-forwarder.log
+```
+
+一个实现上的坑：转发器 fork 解析器时必须**清掉 `MIRA_RELAY_PORT`**，否则解析器会把转发器
+自己的端口报回来，转发成环。（它不会误判自己是 Mirasim 的代理 —— 解析器只看 `lsof` 里
+COMMAND 匹配 `Mirasim` 的进程，转发器的 COMMAND 是 `node`。）
+
 
 ## 用法
 
@@ -186,9 +224,12 @@ MIRA_WAIT_SECS=30 claude-mira        # 等最多 30s 让代理出现
   "type": "custom",
   "command": "/Users/<you>/.local/bin/claude-acp-mira",
   "args": [],
-  "env": {}
+  "env": { "MIRA_RELAY_PORT": "62999" }
 }
 ```
+
+`env` 里那个端口指向[常驻转发器](#常驻转发器)（固定不变），所以 Mirasim 会话轮换时不用重启
+Zed 的 agent。没装转发器就去掉 `env` 那行，让它每次启动自己发现 —— 代价是会话一换就得重启 agent。
 
 建议保留原来的 `claude-acp` registry 条目 —— 那是你的原生登录态逃生口，两个可以并存，在 agent
 面板里自由切。
@@ -229,11 +270,20 @@ rm -rf ~/.local/share/mirasim-acp
   就 `dispose()`。没有代理时脚本会明确报错退出（不静默失败），并提示怎么让它起来。
 - **`MIRA_WAIT_SECS=<n>`** 可以让脚本等代理出现（轮询，默认 0 = 立刻失败）。适合「先启动 Zed
   agent，再去 Mirasim 开会话」这种顺序。
-- **端口在启动时发现一次**。Zed 的 ACP server 是长驻进程，如果它绑定的那个会话结束了，端口就没了，
-  这个 agent 也就断了 —— 需要在 Zed 里重启 agent / 开新 thread 重新发现。
-  （想彻底解决得自己起一个常驻转发器，每个请求重新解析当前端口。本仓库没做。）
+- **端口只在客户端启动时发现一次**。长驻客户端（Zed）请用[常驻转发器](#常驻转发器)把这层解耦，
+  否则绑定的会话一结束就得重启 agent。
 - 走这条链路的请求**计入你的 Mirasim 配额**，并会被 relay 按应用自身的记录设置记录下来。
 - 适配器版本写在 `install.sh` 的 `ACP_VERSION` 里，跟 Zed registry 的版本不会自动同步。
+
+## 卸载补充
+
+装了转发器的话还要：
+
+```bash
+launchctl bootout gui/$UID/local.mirasim-relay-forwarder
+rm ~/Library/LaunchAgents/local.mirasim-relay-forwarder.plist
+```
+
 
 
 ## 免责

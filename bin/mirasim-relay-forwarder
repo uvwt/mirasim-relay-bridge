@@ -1,0 +1,153 @@
+#!/usr/bin/env node
+// mirasim-relay-forwarder — 固定端口的常驻转发器。
+//
+// 解决的问题：Mirasim 的反代跟着每次 agent run 走，run 结束就销毁。长驻的客户端
+// （比如 Zed 的 ACP server）在启动时发现一次端口，那个会话一结束就断了。
+//
+// 这里监听一个固定端口，每个请求都用当前有效的 Mirasim 端口转发；上游连不上就
+// 重新解析再重试一次。于是只要**任意**一个 Mirasim 会话活着，客户端就不用重启。
+//
+//   客户端 → 127.0.0.1:62999（本进程，固定）→ 127.0.0.1:<proxyPort>（动态）→ relay
+//
+// 环境变量：
+//   MIRA_FORWARD_PORT  监听端口（默认 62999）
+//   MIRA_RESOLVER      端口解析器路径（默认同目录的 mirasim-relay-port）
+'use strict';
+
+const http = require('node:http');
+const path = require('node:path');
+const { execFile } = require('node:child_process');
+
+const LISTEN_HOST = '127.0.0.1';
+const LISTEN_PORT = Number(process.env.MIRA_FORWARD_PORT || 62999);
+const RESOLVER = process.env.MIRA_RESOLVER || path.join(__dirname, 'mirasim-relay-port');
+const RESOLVE_TIMEOUT_MS = 25000;
+
+let cachedPort = null;
+let resolving = null;
+
+function log(msg) {
+  process.stderr.write(`[${new Date().toISOString()}] ${msg}\n`);
+}
+
+// 并发请求共享同一次解析，避免同时 fork 出一堆 lsof。
+function resolvePort() {
+  if (resolving) return resolving;
+  resolving = new Promise((resolve) => {
+    const env = { ...process.env };
+    // 关键：解析器要是继承了 MIRA_RELAY_PORT，就会指回我们自己，成环。
+    delete env.MIRA_RELAY_PORT;
+    execFile(RESOLVER, [], { env, timeout: RESOLVE_TIMEOUT_MS }, (err, stdout, stderr) => {
+      resolving = null;
+      const port = Number(String(stdout).trim());
+      if (err || !Number.isInteger(port) || port <= 0 || port > 65535) {
+        const first = String(stderr).trim().split('\n')[0] || (err && err.message) || '未知原因';
+        log(`解析反代端口失败：${first}`);
+        cachedPort = null;
+        return resolve(null);
+      }
+      if (port !== cachedPort) log(`反代端口 → ${port}`);
+      cachedPort = port;
+      resolve(port);
+    });
+  });
+  return resolving;
+}
+
+function fail(res, status, message) {
+  if (res.headersSent) return res.destroy();
+  const payload = JSON.stringify({ type: 'error', error: { type: 'api_error', message } });
+  res.writeHead(status, { 'content-type': 'application/json' });
+  res.end(payload);
+}
+
+// 连不上/连接被掐 —— 端口大概率已经随会话销毁了，值得重新解析后重试。
+const RETRYABLE = new Set(['ECONNREFUSED', 'ECONNRESET', 'EHOSTUNREACH', 'ENOTFOUND', 'EPIPE']);
+function retryable(err) {
+  return err && (RETRYABLE.has(err.code) || err.message === 'socket hang up');
+}
+
+function forward(port, req, res, body) {
+  return new Promise((resolve, reject) => {
+    const headers = { ...req.headers };
+    delete headers.host;
+    delete headers['content-length'];
+    if (body.length) headers['content-length'] = String(body.length);
+
+    const upstream = http.request(
+      { host: LISTEN_HOST, port, method: req.method, path: req.url, headers },
+      (up) => {
+        // 响应必须原样流式透传（SSE 全靠这个），不能缓冲。
+        res.writeHead(up.statusCode || 502, up.headers);
+        up.pipe(res);
+        up.on('end', resolve);
+        up.on('error', (err) => (res.headersSent ? res.destroy() : reject(err)));
+      },
+    );
+
+    // 只有还没往下游写过任何字节时才允许重试，否则只能断开。
+    upstream.on('error', (err) => (res.headersSent ? res.destroy() : reject(err)));
+    res.on('close', () => upstream.destroyed || upstream.destroy());
+
+    upstream.end(body);
+  });
+}
+
+const server = http.createServer((req, res) => {
+  if (req.url === '/__mira/health') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    return res.end(JSON.stringify({
+      ok: true, listen: LISTEN_PORT, upstreamPort: cachedPort, resolver: RESOLVER,
+    }));
+  }
+
+  const chunks = [];
+  req.on('data', (c) => chunks.push(c));
+  req.on('error', () => fail(res, 400, '读取请求体失败'));
+  req.on('end', async () => {
+    const body = Buffer.concat(chunks);
+    const noProxy = 'Mirasim 没有可用的反代端口：反代跟着 agent run 走，'
+      + '在 Mirasim 里开一个会话让它起来。';
+
+    let port = cachedPort || (await resolvePort());
+    if (!port) return fail(res, 503, noProxy);
+
+    try {
+      await forward(port, req, res, body);
+    } catch (err) {
+      if (!retryable(err)) return fail(res, 502, `转发失败：${err.message}`);
+      log(`端口 ${port} 连不上（${err.code || err.message}），重新解析后重试`);
+      cachedPort = null;
+      const retryPort = await resolvePort();
+      if (!retryPort) return fail(res, 503, noProxy);
+      try {
+        await forward(retryPort, req, res, body);
+      } catch (err2) {
+        fail(res, 502, `重试仍失败：${err2.message}`);
+      }
+    }
+  });
+});
+
+// 流式响应可能开很久，别让 Node 的默认超时把它掐掉。
+server.timeout = 0;
+server.requestTimeout = 0;
+server.headersTimeout = 0;
+
+server.on('error', (err) => {
+  if (err.code === 'EADDRINUSE') {
+    log(`端口 ${LISTEN_PORT} 已被占用（转发器已经在跑？）`);
+    process.exit(1);
+  }
+  log(`server error: ${err.message}`);
+  process.exit(1);
+});
+
+server.listen(LISTEN_PORT, LISTEN_HOST, () => {
+  log(`转发器就绪：http://${LISTEN_HOST}:${LISTEN_PORT} → Mirasim 反代（动态解析）`);
+  resolvePort();  // 预热，顺便在日志里早点暴露问题
+});
+
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, () => { log(`收到 ${sig}，退出`); server.close(() => process.exit(0)); });
+}

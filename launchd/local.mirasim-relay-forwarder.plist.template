@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- 模板：install.sh --daemon 会替换 __NODE__ / __SCRIPT__ / __PORT__ / __LOG__ 后安装 -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.mirasim-relay-forwarder</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <!-- 直接给 node 的绝对路径：launchd 的 PATH 很干净，靠 shebang 的 env node 找不到 -->
+    <string>__NODE__</string>
+    <string>__SCRIPT__</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>MIRA_FORWARD_PORT</key>
+    <string>__PORT__</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <!-- 端口被占用时会 exit 1，配合 KeepAlive 会不停重启；节流一下 -->
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+
+  <key>StandardOutPath</key>
+  <string>__LOG__</string>
+  <key>StandardErrorPath</key>
+  <string>__LOG__</string>
+
+  <key>ProcessType</key>
+  <string>Background</string>
+</dict>
+</plist>
