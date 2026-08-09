@@ -1,11 +1,15 @@
 #!/bin/zsh
 # mirasim-relay-port — 打印 Mirasim 本地 Anthropic 反代的端口，找不到则退出 1。
 #
-# Mirasim 的 proxyPort 是运行时分配的（每次启动 / 每个 agent 会话都可能不同），只能动态发现：
-# 在它监听的本地端口里，GET /v1/models 返回模型列表的是反代，返回 HTML 的是 web UI。
-# 端口号从小到大试，优先命中 Mirasim 启动时就建好的那个（比单次会话的代理活得久）。
+# 重要：反代不是应用级常驻的。Mirasim 为每次 agent run 起一个代理，run 结束就
+# dispose()。所以「Mirasim 开着」不够 —— 必须有一个正在跑的 agent 会话。
 #
-# MIRA_RELAY_PORT=<port> 可跳过发现、直接指定。
+# 端口也因此是运行时分配的：多个会话同时开着就有多个端口，重启全变。所以只能动态发现：
+# 在它监听的本地端口里，GET /v1/models 返回模型列表的是反代
+# （web UI 返回 HTML，shell 端点返回 401 bad shell token）。
+#
+# MIRA_RELAY_PORT=<port>  跳过发现、直接指定
+# MIRA_WAIT_SECS=<n>      没有代理时最多轮询等 n 秒（默认 0 = 立刻失败）
 
 emulate -L zsh
 set -uo pipefail
@@ -17,18 +21,45 @@ if [[ -n ${MIRA_RELAY_PORT:-} ]]; then
 fi
 
 # 不用 pgrep：macOS 上它读不到 Mirasim 主进程的 argv，只能匹配到 helper 进程。
-listening=$(lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null |
-            awk '$1 ~ /Mirasim/ && $9 ~ /:[0-9]+$/ { sub(/.*:/, "", $9); print $9 }' | sort -u)
-[[ -n $listening ]] || { print -u2 -- "mirasim-relay-port: Mirasim 没在运行，先打开 Mirasim.app"; exit 1 }
+mirasim_ports() {
+  lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null |
+    awk '$1 ~ /Mirasim/ && $9 ~ /:[0-9]+$/ { sub(/.*:/, "", $9); print $9 }' | sort -u
+}
 
-for p in ${(f)listening}; do
-  body=$(curl -sf --max-time 3 "http://127.0.0.1:$p/v1/models" \
-           -H 'anthropic-version: 2023-06-01' 2>/dev/null) || continue
-  if [[ $body == *'"object":"model"'* ]]; then
-    print -- $p
+find_proxy() {
+  local p body
+  for p in ${(f)1}; do
+    body=$(curl -sf --max-time 3 "http://127.0.0.1:$p/v1/models" \
+             -H 'anthropic-version: 2023-06-01' 2>/dev/null) || continue
+    if [[ $body == *'"object":"model"'* ]]; then
+      print -- $p
+      return 0
+    fi
+  done
+  return 1
+}
+
+wait_secs=${MIRA_WAIT_SECS:-0}
+deadline=$(( SECONDS + wait_secs ))
+app_seen=0
+
+while :; do
+  listening=$(mirasim_ports)
+  [[ -n $listening ]] && app_seen=1
+  if [[ -n $listening ]] && port=$(find_proxy "$listening"); then
+    print -- $port
     exit 0
   fi
+  (( SECONDS >= deadline )) && break
+  sleep 2
 done
 
-print -u2 -- "mirasim-relay-port: Mirasim 在运行，但没找到可用的反代端口（agent 会话可能已全部结束）"
+if (( app_seen )); then
+  print -u2 -- "mirasim-relay-port: Mirasim 在运行，但没有可用的反代端口。"
+  print -u2 -- "  反代跟着 agent run 走，run 结束就销毁 —— 光开着应用不够。"
+  print -u2 -- "  在 Mirasim 里开一个会话（随便发一句）让代理起来，然后重试。"
+  print -u2 -- "  也可以设 MIRA_WAIT_SECS=30 让这里等着代理出现。"
+else
+  print -u2 -- "mirasim-relay-port: Mirasim 没在运行，先打开 Mirasim.app"
+fi
 exit 1

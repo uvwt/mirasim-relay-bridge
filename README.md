@@ -5,6 +5,11 @@
 
 macOS only（依赖 `lsof` 的行为和 macOS 上的进程模型）。
 
+> **前提比你想的严格**：反代**不是应用级常驻**的。Mirasim 为每次 agent run 起一个代理，
+> run 结束就 `dispose()`。所以光开着 Mirasim 不够 —— 得有一个**正在跑的 agent 会话**，
+> 代理才存在。详见[限制](#限制)。
+
+
 ---
 
 ## 问题
@@ -73,14 +78,24 @@ https://mirasim-relay.mirofish.ai
 
 ### 4. 试过但放弃的路：直连 relay
 
-拿配置文件里的托管 token 直接打 relay，返回 `401 invalid user token` —— 它有 `exp`，靠
-refreshToken 续期，而续期由应用负责。
+拿配置文件里的托管 token 直接打 relay，`401 invalid user token`。
 
-登录后端确实有 `/auth/refresh`（同样能从 bundle 里 grep 到），但**不该去调**：服务端一旦轮换
-refreshToken，应用自己存的那份就作废了，代价是被强制重新登录。为了省一个进程依赖去换一个
-「可能把你踢下线」的风险，不划算。
+一开始我以为是 token 过期（它确实有 `exp`，靠 refreshToken 续期）。但等应用刷新出一个**还有
+47 分钟才过期**的新 token 再试，依然 401 —— 所以过期不是原因。回去翻 bundle 才看到真正的门槛：
 
-所以最终方案是走本地端点，凭证刷新继续交给应用 —— 代价是**必须让 Mirasim 开着**。
+```bash
+grep -ohE "'x-mirasim-[a-z0-9-]+'" server.cjs | sort -u
+# x-mirasim-device  x-mirasim-nonce  x-mirasim-sig  x-mirasim-ts  x-mirasim-token …
+```
+
+relay 要的是**签名请求** —— 时间戳 + nonce + 设备标识 + HMAC 签名。光有 bearer token 没用。
+要直连就得把它的签名协议重新实现一遍，既脆弱又没必要。
+
+顺带一个结论：**不要去调登录后端的 `/auth/refresh`**。服务端一旦轮换 refreshToken，应用自己存的
+那份就作废了，代价是被强制重新登录。为了省一个进程依赖去换「可能把你踢下线」的风险，不划算。
+
+所以最终方案是走本地端点，签名和凭证刷新都继续交给应用 —— 代价是**必须让 Mirasim 有活着的会话**。
+
 
 ---
 
@@ -88,13 +103,23 @@ refreshToken，应用自己存的那份就作废了，代价是被强制重新�
 
 ### 端口必须动态发现
 
-`proxyPort` 是运行时分配的。同一时刻可能有多个（应用启动时建的那个 + 每个 agent 会话各自一个），
-重启就全变。所以任何写死端口的配置（包括写进 `settings.json` 的 `env`）都会在下次重启后失效。
+`proxyPort` 是运行时分配的，而且**跟着 agent run 的生命周期走**：
 
-判别哪个端口是反代，用 `GET /v1/models`：反代返回 JSON 模型列表，应用自己的 web UI 端口返回 HTML。
-**零 token 开销**，比发一个真 prompt 去试要好。
+```js
+// server.cjs 里的形状（反混淆后）
+finally { await proxy.dispose(); }
+return { exitCode, sessionId, proxyPort: proxy.port, … }
+```
 
-端口号从小到大试，优先命中应用启动时就建好的那个 —— 它比单次会话的代理活得久。
+同时开两个会话就有两个端口，会话结束端口就消失，应用重启全变。所以任何写死端口的配置（包括写进
+`settings.json` 的 `env`）都会失效。
+
+判别哪个端口是反代，用 `GET /v1/models`：反代返回 JSON 模型列表，应用自己的 web UI 端口返回
+HTML，shell 端点返回 `401 bad shell token`。**零 token 开销**，比发一个真 prompt 去试要好。
+
+（早期版本假设「应用启动时会建一个常驻代理，端口号最小的那个活得最久」—— 这是错的，压根没有
+常驻代理。现在只是按端口号顺序取第一个能用的。）
+
 
 ### 不用 `pgrep`
 
@@ -138,6 +163,7 @@ claude-mira                          # 交互式
 claude-mira -p 'hello'               # 一次性
 claude-mira --model claude-opus-5    # 参数原样透传
 MIRA_RELAY_PORT=62873 claude-mira    # 手动指定端口，跳过发现
+MIRA_WAIT_SECS=30 claude-mira        # 等最多 30s 让代理出现
 ```
 
 想让交互式 shell 里的 `claude` 默认走反代，加到 `~/.zshrc`：
@@ -199,11 +225,16 @@ rm -rf ~/.local/share/mirasim-acp
 
 ## 限制
 
-- **Mirasim.app 必须在跑**，否则脚本会明确报错退出（不静默失败）。
+- **Mirasim 里必须有一个正在跑的 agent 会话**，不只是应用开着。反代跟着 agent run 走，run 结束
+  就 `dispose()`。没有代理时脚本会明确报错退出（不静默失败），并提示怎么让它起来。
+- **`MIRA_WAIT_SECS=<n>`** 可以让脚本等代理出现（轮询，默认 0 = 立刻失败）。适合「先启动 Zed
+  agent，再去 Mirasim 开会话」这种顺序。
+- **端口在启动时发现一次**。Zed 的 ACP server 是长驻进程，如果它绑定的那个会话结束了，端口就没了，
+  这个 agent 也就断了 —— 需要在 Zed 里重启 agent / 开新 thread 重新发现。
+  （想彻底解决得自己起一个常驻转发器，每个请求重新解析当前端口。本仓库没做。）
 - 走这条链路的请求**计入你的 Mirasim 配额**，并会被 relay 按应用自身的记录设置记录下来。
-- 反代端口属于应用/会话的生命周期。启动时发现的端口如果中途被回收，正在跑的进程会断；重开一次
-  就会重新发现。
 - 适配器版本写在 `install.sh` 的 `ACP_VERSION` 里，跟 Zed registry 的版本不会自动同步。
+
 
 ## 免责
 

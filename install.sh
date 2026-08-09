@@ -30,7 +30,8 @@ print -- "==> 自检"
 if port=$("$BIN_DIR/mirasim-relay-port" 2>/dev/null); then
   print -- "    找到反代端口：$port"
 else
-  print -- "    没找到反代端口（Mirasim 没开着？装完照样能用，跑的时候再发现）"
+  print -- "    暂时没有反代端口。反代跟着 agent run 走 —— 在 Mirasim 里开个会话就有了。"
+  print -- "    装完照样能用，跑的时候再发现。"
 fi
 
 case ":$PATH:" in
