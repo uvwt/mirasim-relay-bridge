@@ -170,7 +170,7 @@ Zed → 127.0.0.1:62999（固定，转发器）→ 127.0.0.1:<proxyPort>（每�
   于是 Mirasim 会话轮换时客户端完全无感。
 - 响应**原样流式透传**，SSE 不缓冲（实测首字节/总耗时的比例跟直连一致）。
 - 完全没有代理时返回 **503 + Anthropic 错误结构**，客户端能显示成正常报错而不是崩掉。
-- 所有请求（包括 `GET /__mira/health`）都要求 `Authorization: Bearer <key>`；安装器将随机 Key 保存为 `~/.config/mirasim/relay-api-key`（0600）。
+- 所有请求（包括 `GET /__mira/health`）都要求认证；兼容 `Authorization: Bearer <key>` 和 Anthropic 标准 `x-api-key: <key>`。安装器将随机 Key 保存为 `~/.config/mirasim/relay-api-key`（0600）。
 
 装成 launchd LaunchAgent（`RunAtLoad` + `KeepAlive`，进程被杀会自动拉起）：
 

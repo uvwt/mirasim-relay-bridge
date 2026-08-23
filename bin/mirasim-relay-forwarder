@@ -39,12 +39,15 @@ function loadApiKey() {
 
 const API_KEY = loadApiKey();
 
-function authorized(req) {
-  const header = String(req.headers.authorization || '');
-  const expected = `Bearer ${API_KEY}`;
-  const a = Buffer.from(header);
+function safeEqual(value, expected) {
+  const a = Buffer.from(String(value || ''));
   const b = Buffer.from(expected);
   return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function authorized(req) {
+  return safeEqual(req.headers.authorization, `Bearer ${API_KEY}`)
+    || safeEqual(req.headers['x-api-key'], API_KEY);
 }
 
 let cachedPort = null;
