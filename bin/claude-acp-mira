@@ -26,7 +26,12 @@ ACP_BIN=${MIRA_ACP_BIN:-$HOME/.local/share/mirasim-acp/node_modules/.bin/claude-
 port=$("${0:A:h}/mirasim-relay-port") || exit 1
 
 export ANTHROPIC_BASE_URL="http://127.0.0.1:$port"
-export ANTHROPIC_AUTH_TOKEN="mirasim-relay-managed-credential"  # 占位符；真凭证由 Mirasim 注入
+API_KEY_FILE=${MIRA_API_KEY_FILE:-$HOME/.config/mirasim/relay-api-key}
+if [[ -r $API_KEY_FILE ]] && api_key=$(<"$API_KEY_FILE") && [[ -n $api_key ]]; then
+  export ANTHROPIC_AUTH_TOKEN="$api_key"
+else
+  export ANTHROPIC_AUTH_TOKEN="mirasim-relay-managed-credential"  # 直连 Mirasim 动态端口时的占位符
+fi
 unset ANTHROPIC_API_KEY
 
 print -u2 -- "claude-acp-mira: → $ANTHROPIC_BASE_URL"

@@ -16,12 +16,36 @@
 
 const http = require('node:http');
 const path = require('node:path');
+const fs = require('node:fs');
+const crypto = require('node:crypto');
 const { execFile } = require('node:child_process');
 
 const LISTEN_HOST = '127.0.0.1';
 const LISTEN_PORT = Number(process.env.MIRA_FORWARD_PORT || 62999);
 const RESOLVER = process.env.MIRA_RESOLVER || path.join(__dirname, 'mirasim-relay-port');
 const RESOLVE_TIMEOUT_MS = 25000;
+const API_KEY_FILE = process.env.MIRA_API_KEY_FILE || path.join(process.env.HOME || '', '.config/mirasim/relay-api-key');
+
+function loadApiKey() {
+  try {
+    const key = fs.readFileSync(API_KEY_FILE, 'utf8').trim();
+    if (!key) throw new Error('密钥为空');
+    return key;
+  } catch (err) {
+    log(`读取 API Key 失败：${err.message}`);
+    process.exit(1);
+  }
+}
+
+const API_KEY = loadApiKey();
+
+function authorized(req) {
+  const header = String(req.headers.authorization || '');
+  const expected = `Bearer ${API_KEY}`;
+  const a = Buffer.from(header);
+  const b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
 
 let cachedPort = null;
 let resolving = null;
@@ -94,6 +118,16 @@ function forward(port, req, res, body) {
 }
 
 const server = http.createServer((req, res) => {
+  if (!authorized(req)) {
+    res.writeHead(401, {
+      'content-type': 'application/json',
+      'www-authenticate': 'Bearer',
+    });
+    return res.end(JSON.stringify({
+      type: 'error',
+      error: { type: 'authentication_error', message: 'Invalid or missing API key' },
+    }));
+  }
   if (req.url === '/__mira/health') {
     res.writeHead(200, { 'content-type': 'application/json' });
     return res.end(JSON.stringify({

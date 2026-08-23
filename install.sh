@@ -13,6 +13,7 @@ ACP_VERSION=${ACP_VERSION:-0.66.0}
 BIN_DIR=${BIN_DIR:-$HOME/.local/bin}
 ACP_DIR=${ACP_DIR:-$HOME/.local/share/mirasim-acp}
 FORWARD_PORT=${MIRA_FORWARD_PORT:-62999}
+API_KEY_FILE=${MIRA_API_KEY_FILE:-$HOME/.config/mirasim/relay-api-key}
 LABEL=local.mirasim-relay-forwarder
 PLIST=$HOME/Library/LaunchAgents/$LABEL.plist
 LOG=$HOME/Library/Logs/mirasim-relay-forwarder.log
@@ -38,6 +39,18 @@ else
 fi
 
 if (( want_daemon )); then
+  print -- "==> 准备 Bearer API Key"
+  mkdir -p "${API_KEY_FILE:h}"
+  if [[ ! -s $API_KEY_FILE ]]; then
+    umask 077
+    openssl rand -hex 32 > "$API_KEY_FILE"
+    print -- "    已生成：$API_KEY_FILE"
+  else
+    chmod 600 "$API_KEY_FILE"
+    print -- "    复用现有：$API_KEY_FILE"
+  fi
+  api_key=$(<"$API_KEY_FILE")
+
   print -- "==> 装常驻转发器（launchd，端口 $FORWARD_PORT）"
   node_bin=$(command -v node || true)
   if [[ -z $node_bin ]]; then
@@ -53,7 +66,7 @@ if (( want_daemon )); then
     launchctl bootout "gui/$UID/$LABEL" 2>/dev/null || true
     launchctl bootstrap "gui/$UID" "$PLIST"
     sleep 2
-    if health=$(curl -sf --max-time 5 "http://127.0.0.1:$FORWARD_PORT/__mira/health" 2>/dev/null); then
+    if health=$(curl -sf --max-time 5 "http://127.0.0.1:$FORWARD_PORT/__mira/health"                  -H "Authorization: Bearer $api_key" 2>/dev/null); then
       print -- "    起来了：$health"
     else
       print -u2 -- "    还没响应，看日志：$LOG"
@@ -100,7 +113,8 @@ if (( want_daemon )); then
 转发器管理：
   launchctl kickstart -k gui/$UID/$LABEL     # 重启
   launchctl bootout gui/$UID/$LABEL          # 停掉
-  curl -s http://127.0.0.1:$FORWARD_PORT/__mira/health
+  curl -s http://127.0.0.1:$FORWARD_PORT/__mira/health \
+    -H "Authorization: Bearer \$(cat $API_KEY_FILE)"
   tail -f $LOG
 EOF
 else

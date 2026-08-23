@@ -170,7 +170,7 @@ Zed → 127.0.0.1:62999（固定，转发器）→ 127.0.0.1:<proxyPort>（每�
   于是 Mirasim 会话轮换时客户端完全无感。
 - 响应**原样流式透传**，SSE 不缓冲（实测首字节/总耗时的比例跟直连一致）。
 - 完全没有代理时返回 **503 + Anthropic 错误结构**，客户端能显示成正常报错而不是崩掉。
-- `GET /__mira/health` 看当前状态。
+- 所有请求（包括 `GET /__mira/health`）都要求 `Authorization: Bearer <key>`；安装器将随机 Key 保存为 `~/.config/mirasim/relay-api-key`（0600）。
 
 装成 launchd LaunchAgent（`RunAtLoad` + `KeepAlive`，进程被杀会自动拉起）：
 
@@ -178,12 +178,15 @@ Zed → 127.0.0.1:62999（固定，转发器）→ 127.0.0.1:<proxyPort>（每�
 ./install.sh --daemon
 ```
 
+安装器会生成或复用 `~/.config/mirasim/relay-api-key`。客户端通过 `ANTHROPIC_AUTH_TOKEN` 携带同一 Key；因此固定端口也可以安全地放到 Cloudflare Tunnel 后面，但仍建议限制域名和访问来源。密钥文件不要提交到 Git。
+
 管理：
 
 ```bash
 launchctl kickstart -k gui/$UID/local.mirasim-relay-forwarder   # 重启
 launchctl bootout gui/$UID/local.mirasim-relay-forwarder        # 停掉
-curl -s http://127.0.0.1:62999/__mira/health
+curl -s http://127.0.0.1:62999/__mira/health \
+  -H "Authorization: Bearer $(cat ~/.config/mirasim/relay-api-key)"
 tail -f ~/Library/Logs/mirasim-relay-forwarder.log
 ```
 
@@ -244,7 +247,7 @@ Zed 的 agent。没装转发器就去掉 `env` 那行，让它每次启动自己
 ```json
 "claudeCode.environmentVariables": [
   { "name": "ANTHROPIC_BASE_URL",   "value": "http://127.0.0.1:62999" },
-  { "name": "ANTHROPIC_AUTH_TOKEN", "value": "mirasim-relay-managed-credential" }
+  { "name": "ANTHROPIC_AUTH_TOKEN", "value": "<复制 ~/.config/mirasim/relay-api-key 的内容>" }
 ]
 ```
 
@@ -301,12 +304,13 @@ VSCode 那条不用等插件 UI —— 直接拿它自带的二进制按插件�
 
 ```bash
 env ANTHROPIC_BASE_URL=http://127.0.0.1:62999 \
-    ANTHROPIC_AUTH_TOKEN=mirasim-relay-managed-credential \
+    ANTHROPIC_AUTH_TOKEN="$(cat ~/.config/mirasim/relay-api-key)" \
     ~/.vscode/extensions/anthropic.claude-code-*/resources/native-binary/claude \
     -p 'reply with exactly: VSCODE RELAY OK'
 ```
 
-跑之前 `curl -s http://127.0.0.1:62999/__mira/health` 看一眼 `upstreamPort`，跑完再看一眼：
+跑之前 `curl -s http://127.0.0.1:62999/__mira/health \
+  -H "Authorization: Bearer $(cat ~/.config/mirasim/relay-api-key)"` 看一眼 `upstreamPort`，跑完再看一眼：
 从 `null` 变成具体端口，就说明这一轮确实是转发器转出去的，而不是走了原生登录态。
 
 ## 卸载

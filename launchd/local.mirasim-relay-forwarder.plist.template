@@ -17,6 +17,8 @@
   <dict>
     <key>MIRA_FORWARD_PORT</key>
     <string>__PORT__</string>
+    <key>MIRA_API_KEY_FILE</key>
+    <string>__API_KEY_FILE__</string>
     <key>PATH</key>
     <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
   </dict>
