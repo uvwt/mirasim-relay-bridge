@@ -237,6 +237,50 @@ Zed 的 agent。没装转发器就去掉 `env` 那行，让它每次启动自己
 注意 Zed 的 `agent_servers.env` 只能写静态值，所以**不能**在那里直接写 `ANTHROPIC_BASE_URL`：
 端口是动态的。包一层脚本正是为了这个。
 
+### VSCode（Claude Code 插件）
+
+这里**不需要新脚本** —— 有了转发器，静态 env 就够了。并进 VSCode 的 **User** settings，重启窗口：
+
+```json
+"claudeCode.environmentVariables": [
+  { "name": "ANTHROPIC_BASE_URL",   "value": "http://127.0.0.1:62999" },
+  { "name": "ANTHROPIC_AUTH_TOKEN", "value": "mirasim-relay-managed-credential" }
+]
+```
+
+跟 Zed 那节的结论正好相反，原因就是端口：Zed 要包脚本是因为它只能写静态值而端口是动态的；
+这里指向的是[常驻转发器](#常驻转发器)的固定端口，所以静态值反而是对的。**没装转发器就别走这条路**，
+写死的端口活不过一次会话轮换。
+
+依据是插件的 `resolveClaudeBinary()`（2.1.241）：这个设置经 `Qh()` 盖在 `{...process.env}` 上，
+再传给 spawn，所以插件自带的那个二进制会照单全收。两点要注意：设置的 `scope` 是 `machine`，
+写进 workspace settings 不生效；env 只在 spawn 时读一次，改完要 reload window。
+
+#### 没有转发器时：`claudeProcessWrapper`
+
+插件另留了个口子可以动态发现端口，代价是每次 spawn 才解析一次（会话一换照样失效）：
+
+```js
+// resolveClaudeBinary() 反混淆后
+if (e) return { pathToClaudeCodeExecutable: e, executableArgs: r ? [r] : [], env: t };
+//              ^ 你的 wrapper                                  ^ 插件自带的 binary
+```
+
+配上 `Su()` 的分发（`executableArgs` 非空时 `command=wrapper, args=[...executableArgs, ...cliArgs]`），
+实际调用形如 `wrapper <插件自带binary> <args…>`。所以 **`claude-mira` 不能直接填进去** ——
+它无视 `$1`、`exec` 自己的 `~/.local/bin/claude`，结果是版本错配，而且那个 binary 路径会变成一个
+prompt 参数。得另写一个只注入、不换 binary 的：
+
+```zsh
+port=$("${0:A:h}/mirasim-relay-port") || exit 1
+export ANTHROPIC_BASE_URL="http://127.0.0.1:$port"
+export ANTHROPIC_AUTH_TOKEN="mirasim-relay-managed-credential"
+exec "$@"          # ← 关键：透传插件给的 binary 和参数
+```
+
+顺带一个副作用：一旦设了 `claudeProcessWrapper`，插件会把 `resolvePermissionModeInCli` 翻成
+`false`，权限模式改由插件侧解析。
+
 ## 验证
 
 ```bash
@@ -252,6 +296,18 @@ session/prompt: {..."stopReason":"end_turn","usage":{...}}
 AGENT TEXT: ACP RELAY OK
 STDERR: claude-acp-mira: → http://127.0.0.1:61855
 ```
+
+VSCode 那条不用等插件 UI —— 直接拿它自带的二进制按插件的方式注入 env 跑一轮就行：
+
+```bash
+env ANTHROPIC_BASE_URL=http://127.0.0.1:62999 \
+    ANTHROPIC_AUTH_TOKEN=mirasim-relay-managed-credential \
+    ~/.vscode/extensions/anthropic.claude-code-*/resources/native-binary/claude \
+    -p 'reply with exactly: VSCODE RELAY OK'
+```
+
+跑之前 `curl -s http://127.0.0.1:62999/__mira/health` 看一眼 `upstreamPort`，跑完再看一眼：
+从 `null` 变成具体端口，就说明这一轮确实是转发器转出去的，而不是走了原生登录态。
 
 ## 卸载
 
