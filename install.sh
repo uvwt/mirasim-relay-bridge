@@ -24,7 +24,7 @@ want_daemon=0
 
 print -- "==> 装 wrapper 到 $BIN_DIR"
 mkdir -p "$BIN_DIR"
-for f in mirasim-relay-port mirasim-relay-forwarder claude-mira claude-acp-mira; do
+for f in mirasim-relay-port mirasim-relay-forwarder mirasim-relay-anchor-child claude-mira claude-acp-mira; do
   install -m 0755 "$SRC/bin/$f" "$BIN_DIR/$f"
   print -- "    $f"
 done
@@ -77,9 +77,11 @@ fi
 print -- "==> 自检"
 if port=$("$BIN_DIR/mirasim-relay-port" 2>/dev/null); then
   print -- "    找到反代端口：$port"
+elif (( want_daemon )); then
+  print -u2 -- "    常驻转发器暂未建立反代；检查日志：$LOG"
 else
-  print -- "    暂时没有反代端口。反代跟着 agent run 走 —— 在 Mirasim 里开个会话就有了。"
-  print -- "    装完照样能用，跑的时候再发现。"
+  print -- "    暂时没有反代端口。未启用常驻转发器时，需要先让 Mirasim 有一个正在运行的 agent 会话。"
+  print -- "    长驻客户端建议重跑：./install.sh --daemon"
 fi
 
 case ":$PATH:" in

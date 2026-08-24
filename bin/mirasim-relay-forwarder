@@ -4,26 +4,34 @@
 // 解决的问题：Mirasim 的反代跟着每次 agent run 走，run 结束就销毁。长驻的客户端
 // （比如 Zed 的 ACP server）在启动时发现一次端口，那个会话一结束就断了。
 //
-// 这里监听一个固定端口，每个请求都用当前有效的 Mirasim 端口转发；上游连不上就
-// 重新解析再重试一次。于是只要**任意**一个 Mirasim 会话活着，客户端就不用重启。
+// 这里监听一个固定端口，并在没有可用 Mirasim agent run 时自动启动一个无模型调用的
+// anchor run 来维持代理生命周期。真实会话存在时可以直接复用；会话结束后会自动补位。
 //
 //   客户端 → 127.0.0.1:62999（本进程，固定）→ 127.0.0.1:<proxyPort>（动态）→ relay
 //
 // 环境变量：
-//   MIRA_FORWARD_PORT  监听端口（默认 62999）
-//   MIRA_RESOLVER      端口解析器路径（默认同目录的 mirasim-relay-port）
+//   MIRA_FORWARD_PORT   监听端口（默认 62999）
+//   MIRA_RESOLVER       端口解析器路径（默认同目录的 mirasim-relay-port）
+//   MIRA_MIRASIM_BIN    Mirasim Electron 可执行文件
+//   MIRA_MIRASIM_SERVER Mirasim server.cjs 路径
+//   MIRA_ANCHOR_CHILD   anchor 子进程路径
 'use strict';
 
 const http = require('node:http');
 const path = require('node:path');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
-const { execFile } = require('node:child_process');
+const { execFile, spawn } = require('node:child_process');
 
 const LISTEN_HOST = '127.0.0.1';
 const LISTEN_PORT = Number(process.env.MIRA_FORWARD_PORT || 62999);
 const RESOLVER = process.env.MIRA_RESOLVER || path.join(__dirname, 'mirasim-relay-port');
+const MIRASIM_BIN = process.env.MIRA_MIRASIM_BIN || '/Applications/Mirasim.app/Contents/MacOS/Mirasim';
+const MIRASIM_SERVER = process.env.MIRA_MIRASIM_SERVER || '/Applications/Mirasim.app/Contents/Resources/server.cjs';
+const ANCHOR_CHILD = process.env.MIRA_ANCHOR_CHILD || path.join(__dirname, 'mirasim-relay-anchor-child');
 const RESOLVE_TIMEOUT_MS = 25000;
+const ANCHOR_WAIT_SECS = 12;
+const ANCHOR_RESTART_MS = 3000;
 const API_KEY_FILE = process.env.MIRA_API_KEY_FILE || path.join(process.env.HOME || '', '.config/mirasim/relay-api-key');
 
 function loadApiKey() {
@@ -51,21 +59,24 @@ function authorized(req) {
 }
 
 let cachedPort = null;
-let resolving = null;
+let ensuring = null;
+let anchor = null;
+let restartTimer = null;
+let shuttingDown = false;
 
 function log(msg) {
   process.stderr.write(`[${new Date().toISOString()}] ${msg}\n`);
 }
 
-// 并发请求共享同一次解析，避免同时 fork 出一堆 lsof。
-function resolvePort() {
-  if (resolving) return resolving;
-  resolving = new Promise((resolve) => {
+function resolvePort(waitSecs = 0) {
+  return new Promise((resolve) => {
     const env = { ...process.env };
-    // 关键：解析器要是继承了 MIRA_RELAY_PORT，就会指回我们自己，成环。
+    // 解析器要是继承了 MIRA_RELAY_PORT，就会指回固定转发端口，形成自环。
     delete env.MIRA_RELAY_PORT;
+    delete env.MIRA_WAIT_SECS;
+    if (waitSecs > 0) env.MIRA_WAIT_SECS = String(waitSecs);
+
     execFile(RESOLVER, [], { env, timeout: RESOLVE_TIMEOUT_MS }, (err, stdout, stderr) => {
-      resolving = null;
       const port = Number(String(stdout).trim());
       if (err || !Number.isInteger(port) || port <= 0 || port > 65535) {
         const first = String(stderr).trim().split('\n')[0] || (err && err.message) || '未知原因';
@@ -78,7 +89,88 @@ function resolvePort() {
       resolve(port);
     });
   });
-  return resolving;
+}
+
+function killAnchorGroup(pid, signal = 'SIGTERM') {
+  if (!pid) return;
+  try {
+    // anchor 单独建立进程组，确保 Mirasim CLI 和等待子进程一起退出，不留孤儿进程。
+    process.kill(-pid, signal);
+  } catch (err) {
+    if (err.code !== 'ESRCH') log(`停止 anchor 进程组失败：${err.message}`);
+  }
+}
+
+function scheduleEnsure() {
+  if (shuttingDown || restartTimer) return;
+  restartTimer = setTimeout(() => {
+    restartTimer = null;
+    void ensurePort();
+  }, ANCHOR_RESTART_MS);
+}
+
+function startAnchor() {
+  if (anchor && anchor.exitCode == null && !anchor.killed) return anchor;
+  for (const file of [MIRASIM_BIN, MIRASIM_SERVER, ANCHOR_CHILD]) {
+    if (!fs.existsSync(file)) {
+      log(`无法启动 anchor，文件不存在：${file}`);
+      return null;
+    }
+  }
+
+  const env = {
+    ...process.env,
+    ELECTRON_RUN_AS_NODE: '1',
+    MIRASIM_RECORD: '0',
+    MIRASIM_QUIET: '1',
+    MIRASIM_CLAUDE_BIN: ANCHOR_CHILD,
+  };
+  delete env.MIRA_RELAY_PORT;
+
+  const child = spawn(MIRASIM_BIN, [MIRASIM_SERVER, 'claude'], {
+    env,
+    detached: true,
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  anchor = child;
+  log(`启动 Mirasim 常驻代理 anchor（pid ${child.pid ?? 'unknown'}）`);
+
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk) => {
+    for (const line of chunk.split(/\r?\n/).map((v) => v.trim()).filter(Boolean)) {
+      log(`anchor: ${line}`);
+    }
+  });
+  child.on('error', (err) => {
+    if (anchor === child) anchor = null;
+    cachedPort = null;
+    log(`anchor 启动失败：${err.message}`);
+    scheduleEnsure();
+  });
+  child.on('exit', (code, signal) => {
+    const pid = child.pid;
+    if (anchor === child) anchor = null;
+    cachedPort = null;
+    killAnchorGroup(pid);
+    log(`anchor 已退出（code=${code ?? '-'} signal=${signal ?? '-'}）`);
+    scheduleEnsure();
+  });
+  return child;
+}
+
+// 先复用现有真实会话；没有可用代理时才补一个无模型调用的 anchor。
+// 并发请求共享同一次确保流程，避免重复启动 anchor。
+function ensurePort() {
+  if (ensuring) return ensuring;
+  ensuring = (async () => {
+    const existing = await resolvePort();
+    if (existing) return existing;
+    if (!startAnchor()) return null;
+    return resolvePort(ANCHOR_WAIT_SECS);
+  })().finally(() => {
+    ensuring = null;
+  });
+  return ensuring;
 }
 
 function fail(res, status, message) {
@@ -134,7 +226,11 @@ const server = http.createServer((req, res) => {
   if (req.url === '/__mira/health') {
     res.writeHead(200, { 'content-type': 'application/json' });
     return res.end(JSON.stringify({
-      ok: true, listen: LISTEN_PORT, upstreamPort: cachedPort, resolver: RESOLVER,
+      ok: true,
+      listen: LISTEN_PORT,
+      upstreamPort: cachedPort,
+      anchorPid: anchor?.pid ?? null,
+      resolver: RESOLVER,
     }));
   }
 
@@ -143,10 +239,9 @@ const server = http.createServer((req, res) => {
   req.on('error', () => fail(res, 400, '读取请求体失败'));
   req.on('end', async () => {
     const body = Buffer.concat(chunks);
-    const noProxy = 'Mirasim 没有可用的反代端口：反代跟着 agent run 走，'
-      + '在 Mirasim 里开一个会话让它起来。';
+    const noProxy = 'Mirasim 常驻反代未就绪，请检查 mirasim-relay-forwarder 日志中的 anchor 启动错误。';
 
-    let port = cachedPort || (await resolvePort());
+    let port = cachedPort || (await ensurePort());
     if (!port) return fail(res, 503, noProxy);
 
     try {
@@ -155,7 +250,7 @@ const server = http.createServer((req, res) => {
       if (!retryable(err)) return fail(res, 502, `转发失败：${err.message}`);
       log(`端口 ${port} 连不上（${err.code || err.message}），重新解析后重试`);
       cachedPort = null;
-      const retryPort = await resolvePort();
+      const retryPort = await ensurePort();
       if (!retryPort) return fail(res, 503, noProxy);
       try {
         await forward(retryPort, req, res, body);
@@ -181,10 +276,21 @@ server.on('error', (err) => {
 });
 
 server.listen(LISTEN_PORT, LISTEN_HOST, () => {
-  log(`转发器就绪：http://${LISTEN_HOST}:${LISTEN_PORT} → Mirasim 反代（动态解析）`);
-  resolvePort();  // 预热，顺便在日志里早点暴露问题
+  log(`转发器就绪：http://${LISTEN_HOST}:${LISTEN_PORT} → Mirasim 反代（自动 anchor）`);
+  void ensurePort();
 });
 
+function shutdown(sig) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  if (restartTimer) clearTimeout(restartTimer);
+  log(`收到 ${sig}，停止 anchor 并退出`);
+  killAnchorGroup(anchor?.pid);
+  anchor = null;
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 3000).unref();
+}
+
 for (const sig of ['SIGINT', 'SIGTERM']) {
-  process.on(sig, () => { log(`收到 ${sig}，退出`); server.close(() => process.exit(0)); });
+  process.on(sig, () => shutdown(sig));
 }

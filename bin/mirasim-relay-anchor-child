@@ -1,0 +1,4 @@
+#!/bin/sh
+# Mirasim 只需要一个存活的 agent 子进程来维持本地模型代理。
+# 这里不启动 Claude，也不发送任何模型请求；忽略 Mirasim 注入的 Claude 参数，单纯保持进程存活。
+exec /usr/bin/tail -f /dev/null

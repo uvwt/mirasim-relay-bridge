@@ -5,9 +5,9 @@
 
 macOS only（依赖 `lsof` 的行为和 macOS 上的进程模型）。
 
-> **前提比你想的严格**：反代**不是应用级常驻**的。Mirasim 为每次 agent run 起一个代理，
-> run 结束就 `dispose()`。所以光开着 Mirasim 不够 —— 得有一个**正在跑的 agent 会话**，
-> 代理才存在。长驻客户端（Zed）建议配合[常驻转发器](#常驻转发器)。
+> Mirasim 的反代**不是应用级常驻**的：每次 agent run 都会单独创建代理，run 结束就 `dispose()`。
+> 直接使用端口发现脚本时仍需要一个正在运行的 agent 会话；安装[常驻转发器](#常驻转发器)后，
+> 转发器会在没有真实会话时自动维持一个零模型调用的 anchor run，因此 Zed 等长驻客户端无需手动保活。
 
 
 ---
@@ -94,7 +94,8 @@ relay 要的是**签名请求** —— 时间戳 + nonce + 设备标识 + HMAC �
 顺带一个结论：**不要去调登录后端的 `/auth/refresh`**。服务端一旦轮换 refreshToken，应用自己存的
 那份就作废了，代价是被强制重新登录。为了省一个进程依赖去换「可能把你踢下线」的风险，不划算。
 
-所以最终方案是走本地端点，签名和凭证刷新都继续交给应用 —— 代价是**必须让 Mirasim 有活着的会话**。
+所以最终方案仍然是走本地端点，签名和凭证刷新都继续交给应用。直接模式需要 Mirasim 有活着的会话；
+常驻模式则让转发器启动一个不发模型请求的 anchor run，只用于维持 Mirasim 自己的代理生命周期。
 
 
 ---
@@ -145,15 +146,16 @@ cd mirasim-relay-bridge
 ./install.sh
 ```
 
-装三个脚本到 `~/.local/bin`，装 ACP 适配器到 `~/.local/share/mirasim-acp`，然后打印 Zed 配置片段。
+装桥接脚本到 `~/.local/bin`，装 ACP 适配器到 `~/.local/share/mirasim-acp`，然后打印 Zed 配置片段。
 幂等，可反复跑。
 
 | 脚本 | 作用 |
 |---|---|
 | `mirasim-relay-port` | 打印反代端口，找不到则退出 1。其余脚本都调它 |
+| `mirasim-relay-anchor-child` | 零模型调用的占位子进程，让 Mirasim 的 agent run 保持存活 |
 | `claude-mira` | 包 `claude` CLI：发现端口 → 注入 env → `exec claude "$@"` |
 | `claude-acp-mira` | 包 ACP 适配器，给 Zed 用 |
-| `mirasim-relay-forwarder` | 常驻转发器：固定端口对外，每个请求解析当前的 Mirasim 端口 |
+| `mirasim-relay-forwarder` | 常驻转发器：固定端口对外，无代理时自动启动 anchor 并动态解析端口 |
 
 ## 常驻转发器
 
@@ -166,10 +168,14 @@ cd mirasim-relay-bridge
 Zed → 127.0.0.1:62999（固定，转发器）→ 127.0.0.1:<proxyPort>（每次请求现解析）→ relay
 ```
 
-- 端口缓存起来复用；**上游连不上（`ECONNREFUSED`）就作废缓存、重新解析、重试一次**。
-  于是 Mirasim 会话轮换时客户端完全无感。
+- 先复用当前可用的 Mirasim 代理；完全没有代理时，转发器通过 Mirasim 自己的 `claude` CLI 启动一个
+  anchor run，并把 `MIRASIM_CLAUDE_BIN` 指向只会等待的 `mirasim-relay-anchor-child`。anchor 不发 prompt、
+  不调用模型，只让 Mirasim 自己创建的代理保持在 run 生命周期内。
+- 端口缓存起来复用；**上游连不上（`ECONNREFUSED`）就作废缓存、重新解析并按需重建 anchor**。
+  于是 Mirasim 会话轮换、anchor 异常退出时客户端都不需要重启。
+- anchor 使用独立进程组；转发器退出时一起清理，异常退出后会延迟重建，避免残留孤儿进程和紧密重启循环。
 - 响应**原样流式透传**，SSE 不缓冲（实测首字节/总耗时的比例跟直连一致）。
-- 完全没有代理时返回 **503 + Anthropic 错误结构**，客户端能显示成正常报错而不是崩掉。
+- Mirasim 或 anchor 无法建立代理时返回 **503 + Anthropic 错误结构**，客户端能显示成正常报错而不是崩掉。
 - 所有请求（包括 `GET /__mira/health`）都要求认证；兼容 `Authorization: Bearer <key>` 和 Anthropic 标准 `x-api-key: <key>`。安装器将随机 Key 保存为 `~/.config/mirasim/relay-api-key`（0600）。
 
 装成 launchd LaunchAgent（`RunAtLoad` + `KeepAlive`，进程被杀会自动拉起）：
@@ -309,14 +315,19 @@ env ANTHROPIC_BASE_URL=http://127.0.0.1:62999 \
     -p 'reply with exactly: VSCODE RELAY OK'
 ```
 
-跑之前 `curl -s http://127.0.0.1:62999/__mira/health \
-  -H "Authorization: Bearer $(cat ~/.config/mirasim/relay-api-key)"` 看一眼 `upstreamPort`，跑完再看一眼：
-从 `null` 变成具体端口，就说明这一轮确实是转发器转出去的，而不是走了原生登录态。
+跑之前可以检查常驻转发器状态：
+
+```bash
+curl -s http://127.0.0.1:62999/__mira/health \
+  -H "Authorization: Bearer $(cat ~/.config/mirasim/relay-api-key)"
+```
+
+`upstreamPort` 应该是具体动态端口；没有真实 Mirasim 会话时，`anchorPid` 还会显示自动维持代理的 anchor 进程。
 
 ## 卸载
 
 ```bash
-rm ~/.local/bin/{mirasim-relay-port,claude-mira,claude-acp-mira}
+rm ~/.local/bin/{mirasim-relay-port,mirasim-relay-forwarder,mirasim-relay-anchor-child,claude-mira,claude-acp-mira}
 rm -rf ~/.local/share/mirasim-acp
 ```
 
@@ -326,12 +337,11 @@ rm -rf ~/.local/share/mirasim-acp
 
 ## 限制
 
-- **Mirasim 里必须有一个正在跑的 agent 会话**，不只是应用开着。反代跟着 agent run 走，run 结束
-  就 `dispose()`。没有代理时脚本会明确报错退出（不静默失败），并提示怎么让它起来。
-- **`MIRA_WAIT_SECS=<n>`** 可以让脚本等代理出现（轮询，默认 0 = 立刻失败）。适合「先启动 Zed
-  agent，再去 Mirasim 开会话」这种顺序。
-- **端口只在客户端启动时发现一次**。长驻客户端（Zed）请用[常驻转发器](#常驻转发器)把这层解耦，
-  否则绑定的会话一结束就得重启 agent。
+- 直接使用 `mirasim-relay-port` / `claude-mira` 而**没有安装常驻转发器**时，仍需要 Mirasim 有一个正在运行的
+  agent 会话；反代跟着 run 走，run 结束就 `dispose()`。`./install.sh --daemon` 会用零模型调用 anchor 自动补齐这层生命周期。
+- **`MIRA_WAIT_SECS=<n>`** 可以让直接模式等待代理出现（轮询，默认 0 = 立刻失败）。常驻转发器内部会自行等待 anchor 建立代理。
+- Mirasim App 的安装路径和 `server.cjs` 路径属于内部实现细节；常驻模式默认按标准 `/Applications/Mirasim.app` 路径启动，
+  可通过 `MIRA_MIRASIM_BIN`、`MIRA_MIRASIM_SERVER`、`MIRA_ANCHOR_CHILD` 覆盖。
 - 走这条链路的请求**计入你的 Mirasim 配额**，并会被 relay 按应用自身的记录设置记录下来。
 - 适配器版本写在 `install.sh` 的 `ACP_VERSION` 里，跟 Zed registry 的版本不会自动同步。
 
