@@ -8,7 +8,20 @@
 emulate -L zsh
 set -uo pipefail
 
-CLAUDE_BIN=${MIRA_CLAUDE_BIN:-$HOME/.local/bin/claude}
+if [[ -n ${MIRA_CLAUDE_BIN:-} ]]; then
+  CLAUDE_BIN=$MIRA_CLAUDE_BIN
+else
+  CLAUDE_BIN=$(command -v claude 2>/dev/null || true)
+  # PATH 里的 claude 可能是指回本 wrapper 的软链接；这种情况继续尝试默认安装路径，避免递归。
+  if [[ -z $CLAUDE_BIN || ${CLAUDE_BIN:A} == ${0:A} ]]; then
+    CLAUDE_BIN=$HOME/.local/bin/claude
+  fi
+fi
+
+if [[ ${CLAUDE_BIN:A} == ${0:A} ]]; then
+  print -u2 -- "claude-mira: Claude CLI 解析到了 claude-mira 自身，拒绝递归调用（请用 MIRA_CLAUDE_BIN 指定真实 claude 可执行文件）"
+  exit 1
+fi
 [[ -x $CLAUDE_BIN ]] || {
   print -u2 -- "claude-mira: 找不到 claude 可执行文件：$CLAUDE_BIN（可用 MIRA_CLAUDE_BIN 覆盖）"
   exit 1

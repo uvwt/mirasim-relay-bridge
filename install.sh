@@ -60,6 +60,7 @@ if (( want_daemon )); then
     sed -e "s|__NODE__|$node_bin|g" \
         -e "s|__SCRIPT__|$BIN_DIR/mirasim-relay-forwarder|g" \
         -e "s|__PORT__|$FORWARD_PORT|g" \
+        -e "s|__API_KEY_FILE__|$API_KEY_FILE|g" \
         -e "s|__LOG__|$LOG|g" \
         "$SRC/launchd/$LABEL.plist.template" > "$PLIST"
     # 已装过就先卸掉，保证读到新 plist

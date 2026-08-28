@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- 模板：install.sh --daemon 会替换 __NODE__ / __SCRIPT__ / __PORT__ / __LOG__ 后安装 -->
+<!-- 模板：install.sh --daemon 会替换 __NODE__ / __SCRIPT__ / __PORT__ / __API_KEY_FILE__ / __LOG__ 后安装 -->
 <plist version="1.0">
 <dict>
   <key>Label</key>

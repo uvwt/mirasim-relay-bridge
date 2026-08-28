@@ -1,0 +1,17 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  shell-regression:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check shell syntax
+        run: |
+          zsh -n install.sh bin/claude-acp-mira bin/claude-mira bin/mirasim-relay-port tests/regression.zsh
+          sh -n bin/mirasim-relay-anchor-child
+      - name: Run regression tests
+        run: zsh tests/regression.zsh
