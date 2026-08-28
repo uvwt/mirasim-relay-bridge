@@ -8,7 +8,14 @@
 emulate -L zsh
 set -uo pipefail
 
-CLAUDE_BIN=${MIRA_CLAUDE_BIN:-$HOME/.local/bin/claude}
+if [[ -n ${MIRA_CLAUDE_BIN:-} ]]; then
+  CLAUDE_BIN=$MIRA_CLAUDE_BIN
+elif CLAUDE_BIN=$(command -v claude 2>/dev/null); then
+  :
+else
+  CLAUDE_BIN=$HOME/.local/bin/claude
+fi
+
 [[ -x $CLAUDE_BIN ]] || {
   print -u2 -- "claude-mira: 找不到 claude 可执行文件：$CLAUDE_BIN（可用 MIRA_CLAUDE_BIN 覆盖）"
   exit 1

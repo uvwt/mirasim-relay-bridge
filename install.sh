@@ -60,13 +60,15 @@ if (( want_daemon )); then
     sed -e "s|__NODE__|$node_bin|g" \
         -e "s|__SCRIPT__|$BIN_DIR/mirasim-relay-forwarder|g" \
         -e "s|__PORT__|$FORWARD_PORT|g" \
+        -e "s|__API_KEY_FILE__|$API_KEY_FILE|g" \
         -e "s|__LOG__|$LOG|g" \
         "$SRC/launchd/$LABEL.plist.template" > "$PLIST"
     # 已装过就先卸掉，保证读到新 plist
     launchctl bootout "gui/$UID/$LABEL" 2>/dev/null || true
     launchctl bootstrap "gui/$UID" "$PLIST"
     sleep 2
-    if health=$(curl -sf --max-time 5 "http://127.0.0.1:$FORWARD_PORT/__mira/health"                  -H "Authorization: Bearer $api_key" 2>/dev/null); then
+    if health=$(curl -sf --max-time 5 "http://127.0.0.1:$FORWARD_PORT/__mira/health" \
+        -H "Authorization: Bearer $api_key" 2>/dev/null); then
       print -- "    起来了：$health"
     else
       print -u2 -- "    还没响应，看日志：$LOG"
